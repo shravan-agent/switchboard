@@ -51,19 +51,32 @@ const personLinkMintHeaders = privateResponseHeaders;
  */
 const personLinkMintProofAlgorithms = ['ES256'] as const;
 
+export type PersonMintAuthProvider = {
+	readonly $context: Promise<{
+		readonly internalAdapter: Parameters<typeof createDpopReplayStore>[0];
+	}>;
+	readonly api: Pick<SignInProvider['api'], 'getJwks'>;
+};
+
+export type PersonLinkMintProvider = PersonMintAuthProvider & {
+	readonly api: Pick<SignInProvider['api'], 'getJwks' | 'signPersonLinkToken'>;
+};
+
 /** Both mint families authenticate against the same live session and proof stores. */
-export interface PersonMintEdge {
+export interface PersonMintEdge<TProvider extends PersonMintAuthProvider = SignInProvider> {
 	readonly request: Request;
 	readonly secret: string;
 	readonly configuration: SignInConfiguration;
 	readonly platform: Pick<SignInPlatform, 'clock' | 'ids'>;
 	readonly store: Pick<SignInStore, 'persons' | 'authorizations'>;
-	readonly provider: SignInProvider;
+	readonly provider: TProvider;
 	/** The organization's fleet-call guard run, which every authorized mint goes through. */
 	readonly runFleetCall: RunOrganizationFleetCall;
 	readonly tracer?: SignInTracer | undefined;
 }
-export function createPersonMintPorts(props: PersonMintEdge): PersonLinkMintPorts {
+export function createPersonMintPorts(
+	props: PersonMintEdge<PersonMintAuthProvider>,
+): PersonLinkMintPorts {
 	const { request, configuration, platform } = props;
 	const tracer = props.tracer ?? noopSignInTracer;
 	const spanAttributes = { 'url.route': scrubSignInSpanRoute(new URL(request.url).pathname) };
@@ -169,7 +182,7 @@ export function createPersonMintPorts(props: PersonMintEdge): PersonLinkMintPort
 	};
 }
 export async function respondToPersonLinkMint(
-	props: PersonMintEdge & {
+	props: PersonMintEdge<PersonLinkMintProvider> & {
 		readonly client: PersonLinkClient;
 		readonly organizationSegment: string;
 	},

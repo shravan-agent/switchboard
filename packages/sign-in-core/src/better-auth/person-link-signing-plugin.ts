@@ -1,5 +1,5 @@
 import { createAuthEndpoint } from 'better-auth/api';
-import { signJWT } from 'better-auth/plugins/jwt';
+import { signJWT, type ResolvedSigningKey } from 'better-auth/plugins/jwt';
 
 import { signInJwtOptions } from '#sign-in-core/better-auth/native-jwt-options';
 import type { SignInConfiguration } from '#sign-in-core/contracts/deployment-configuration';
@@ -23,6 +23,7 @@ type PersonLinkSigningEndpoint = ReturnType<
  */
 export function createPersonLinkSigningPlugin(props: {
 	readonly configuration: Pick<SignInConfiguration, 'issuer'>;
+	readonly readResolvedKey?: () => ResolvedSigningKey | undefined;
 }): {
 	readonly id: 'person-link-signing';
 	readonly endpoints: { readonly signPersonLinkToken: PersonLinkSigningEndpoint };
@@ -32,13 +33,17 @@ export function createPersonLinkSigningPlugin(props: {
 		endpoints: {
 			signPersonLinkToken: createAuthEndpoint.serverOnly(
 				{ method: 'POST', body: personLinkTokenClaimsSchema },
-				async (context) => ({
-					token: await signJWT(context, {
-						options: signInJwtOptions(props.configuration),
-						header: { typ: personLinkTokenType },
-						payload: context.body,
-					}),
-				}),
+				async (context) => {
+					const resolvedKey = props.readResolvedKey?.();
+					return {
+						token: await signJWT(context, {
+							options: signInJwtOptions(props.configuration),
+							header: { typ: personLinkTokenType },
+							payload: context.body,
+							...(resolvedKey === undefined ? {} : { resolvedKey }),
+						}),
+					};
+				},
 			),
 		},
 	};

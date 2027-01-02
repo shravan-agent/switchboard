@@ -12,6 +12,7 @@ import {
 } from '../../../sign-in-core/src/contracts/sign-in-platform';
 import { createAuthorizationRevisionDeliveryStore } from '../../../sign-in-core/src/storage/authorization-revision-delivery-store';
 import { listPendingDeviceCodesForApprover } from '../../../sign-in-core/src/storage/device-code-store';
+import { readFleetCallReadinessBatch } from '../../../sign-in-core/src/storage/fleet-call-readiness-batch';
 import {
 	organizationIdSchema,
 	personIdSchema,
@@ -21,8 +22,10 @@ import { createPersonSessionStore } from '../../../sign-in-core/src/storage/pers
 import {
 	deviceCode,
 	member,
+	oauthClient,
 	organization,
 	organizationAuthorizationRevisions,
+	personCliLogin,
 	personOrganizationAuthorizationRevisions,
 	session,
 	signInSchema,
@@ -84,6 +87,7 @@ it('uses the clean-start indexes for hot store queries on real SQLite', async ()
 	const connection = new Database(':memory:');
 	const statements: CapturedStatement[] = [];
 	const atomicGroupSizes: number[] = [];
+	const readBatchGroupSizes: number[] = [];
 	const database = drizzle(connection, {
 		schema: signInSchema,
 		logger: {
@@ -99,6 +103,17 @@ it('uses the clean-start indexes for hot store queries on real SQLite', async ()
 				group.map((statement) => z.array(z.unknown()).parse(statement.all())),
 			);
 			return { kind: 'committed', rows: execute.immediate() };
+		} catch {
+			return { kind: 'failed', reason: 'database-error' };
+		}
+	};
+	const runReadBatch: AtomicRunner = async (group) => {
+		try {
+			readBatchGroupSizes.push(group.length);
+			const execute = connection.transaction(() =>
+				group.map((statement) => z.array(z.unknown()).parse(statement.all())),
+			);
+			return { kind: 'committed', rows: execute.deferred() };
 		} catch {
 			return { kind: 'failed', reason: 'database-error' };
 		}
@@ -175,7 +190,30 @@ it('uses the clean-start indexes for hot store queries on real SQLite', async ()
 				machineLabel: `Machine ${String(index)}`,
 			})),
 		);
-		const context = createStorageCaseContext({ openDatabase: () => database, runAtomically });
+		await database.insert(oauthClient).values({
+			id: 'oauth-client-id',
+			clientId: 'owner-fleet-cli-local',
+			name: 'Owner Fleet CLI',
+			redirectUris: JSON.stringify(['http://127.0.0.1/callback']),
+			createdAt: timestamp,
+			updatedAt: timestamp,
+		});
+		await database.insert(personCliLogin).values({
+			id: '019f0000-0000-7000-8000-00000000d242',
+			userId: personId,
+			clientId: 'owner-fleet-cli-local',
+			organizationId,
+			dpopJkt: 'dpop-jkt-plan',
+			approvingSessionId: personId,
+			expiresAt: new Date(now + 60_000),
+			createdAt: timestamp,
+			updatedAt: timestamp,
+		});
+		const context = createStorageCaseContext({
+			openDatabase: () => database,
+			runAtomically,
+			runReadBatch,
+		});
 		const revisions = createAuthorizationRevisionDeliveryStore({
 			openDatabase: () => database,
 			platform: { clock: { now: () => now }, runAtomically },
@@ -327,6 +365,61 @@ it('uses the clean-start indexes for hot store queries on real SQLite', async ()
 			'organization_authorization_revisions',
 			'sqlite_autoindex_organization_authorization_revisions_1',
 		);
+		// Fleet-call readiness batch: 4-SELECT batch; only the small full-table jwks query scans.
+		statements.length = 0;
+		expect(
+			(
+				await readFleetCallReadinessBatch({
+					openDatabase: () => database,
+					platform: context.platform,
+					organizationId,
+				})
+			).kind,
+		).toBe('available');
+		expect(readBatchGroupSizes.at(-1)).toBe(4);
+		const readinessPlans = explainStatements(connection, statements);
+		const jwksPlans = readinessPlans.filter((plan) => /\bfrom ["`]?jwks["`]?\b/iu.test(plan.query));
+		const indexedReadinessPlans = readinessPlans.filter(
+			(plan) => !/\bfrom ["`]?jwks["`]?\b/iu.test(plan.query),
+		);
+		expect(jwksPlans).toHaveLength(1);
+		expect(indexedReadinessPlans).toHaveLength(3);
+		expectEfficientPlans(indexedReadinessPlans);
+		expectIndexedSearch(indexedReadinessPlans, 'organization', 'sqlite_autoindex_organization_1');
+		expectIndexedSearch(
+			indexedReadinessPlans,
+			'organization_authorization_revisions',
+			'sqlite_autoindex_organization_authorization_revisions_1',
+		);
+		expectIndexedSearch(
+			indexedReadinessPlans,
+			'person_organization_authorization_revisions',
+			'person_pending_organization_revision_idx',
+		);
+		// Batched CLI or session snapshot: 3-SELECT batch (named login, approving login, session).
+		const cliBatchPlans = await capture(
+			async () => {
+				expect(
+					(
+						await context.store.authorizations.readCliOrSessionPersonFleetSnapshot(
+							personId,
+							personId,
+							organizationId,
+							'dpop-jkt-plan',
+						)
+					).kind,
+				).toBe('available');
+			},
+			{ allowTemporaryOrderBy: true },
+		);
+		expect(readBatchGroupSizes.at(-1)).toBe(3);
+		expectIndexedSearch(cliBatchPlans, 'person_cli_login', 'sqlite_autoindex_person_cli_login_1');
+		expectIndexedSearch(
+			cliBatchPlans,
+			'person_cli_login',
+			'person_cli_login_approving_session_idx',
+		);
+		expectIndexedSearch(cliBatchPlans, 'session', 'sqlite_autoindex_session_1');
 		const synchronizationPlans = await capture(async () => {
 			expect(
 				(await revisions.readSynchronization({ kind: 'personEverywhere', personId })).kind,

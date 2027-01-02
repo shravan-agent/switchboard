@@ -53,6 +53,7 @@ export interface StorageCaseContext {
 	readonly store: SignInStore;
 	readonly issuedIds: readonly string[];
 	readonly openCount: () => number;
+	readonly readBatchCount: () => number;
 	readonly clockReadCount: () => number;
 	readonly setTime: (milliseconds: number) => void;
 	readonly readFault: () => DatabaseFault | null;
@@ -69,9 +70,11 @@ export interface StorageCaseContext {
 export function createStorageCaseContext(props: {
 	readonly openDatabase: SignInDatabaseFactory;
 	readonly runAtomically: AtomicRunner;
+	readonly runReadBatch?: AtomicRunner;
 	readonly faultInjection?: 'driver' | 'batch';
 }): StorageCaseContext {
 	let openCount = 0;
+	let readBatches = 0;
 	let sequence = 0;
 	let clockReads = 0;
 	let controlledTime = epochMillisecondsSchema.parse(storageCaseTime);
@@ -84,6 +87,7 @@ export function createStorageCaseContext(props: {
 		openCount += 1;
 		return props.openDatabase();
 	};
+	const runReadBatchRunner = props.runReadBatch;
 	const platform: SignInPlatform = {
 		// These isolated provider/store cases do not claim the public outer gate.
 		requestLimiter: { allow: async () => ({ kind: 'allowed' }) },
@@ -133,6 +137,30 @@ export function createStorageCaseContext(props: {
 				return { kind: 'failed', reason: 'database-error' };
 			}
 		},
+		...(runReadBatchRunner === undefined
+			? {}
+			: {
+					runReadBatch: async (group) => {
+						readBatches += 1;
+						try {
+							if (
+								props.faultInjection !== 'driver' &&
+								fault !== null &&
+								group.some((statement) => {
+									const built = inspectBuiltStatement(statement);
+									return (
+										fault !== null &&
+										matchesDatabaseFault({ query: built.sql, parameters: built.params }, fault)
+									);
+								})
+							)
+								return { kind: 'failed', reason: 'database-error' };
+							return await runReadBatchRunner(group);
+						} catch {
+							return { kind: 'failed', reason: 'database-error' };
+						}
+					},
+				}),
 	};
 	return {
 		openDatabase,
@@ -140,6 +168,7 @@ export function createStorageCaseContext(props: {
 		issuedIds,
 		store: createSignInStore({ openDatabase, platform, ownerEmail: storageCaseOwnerEmail }),
 		openCount: () => openCount,
+		readBatchCount: () => readBatches,
 		clockReadCount: () => clockReads,
 		setTime: (milliseconds) => {
 			controlledTime = epochMillisecondsSchema.parse(milliseconds);
@@ -170,6 +199,7 @@ export function createStorageCaseContext(props: {
 		},
 		resetExecutionState: () => {
 			openCount = 0;
+			readBatches = 0;
 			sequence = 0;
 			clockReads = 0;
 			controlledTime = epochMillisecondsSchema.parse(storageCaseTime);

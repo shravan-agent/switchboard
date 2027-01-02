@@ -33,6 +33,9 @@ export default {
 			const context = createStorageCaseContext({
 				openDatabase: host.openDatabase,
 				runAtomically: host.platform.runAtomically,
+				...(host.platform.runReadBatch === undefined
+					? {}
+					: { runReadBatch: host.platform.runReadBatch }),
 				faultInjection: 'driver',
 			});
 			readFault = context.readFault;

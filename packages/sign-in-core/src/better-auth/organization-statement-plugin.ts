@@ -1,6 +1,6 @@
 import type { GenericEndpointContext } from '@better-auth/core';
 import { createAuthEndpoint } from 'better-auth/api';
-import { resolveSigningKey } from 'better-auth/plugins/jwt';
+import { resolveSigningKey, type ResolvedSigningKey } from 'better-auth/plugins/jwt';
 import { z } from 'zod';
 
 import { signInJwtOptions } from '#sign-in-core/better-auth/native-jwt-options';
@@ -23,6 +23,8 @@ import {
 	type OrganizationKeyChangeRun,
 } from '#sign-in-core/organizations/organization-key-change';
 import type { OrganizationStampRenewalProps } from '#sign-in-core/organizations/organization-stamp-renewal';
+import { readFleetCallReadinessBatch } from '#sign-in-core/storage/fleet-call-readiness-batch';
+import type { SignInDatabaseFactory } from '#sign-in-core/storage/models/sign-in-database';
 import { organizationIdSchema, type SignInStore } from '#sign-in-core/storage/models/sign-in-store';
 
 const fleetCallSchema = z.strictObject({ organizationId: organizationIdSchema });
@@ -68,8 +70,13 @@ type SigningEndpoint = ReturnType<
  * without an HTTP route (B2 renew-on-use, owner 9 Nov: there is no daily job). */
 export function createOrganizationStatementPlugin(props: {
 	readonly configuration: SignInConfiguration;
-	readonly platform: Pick<SignInPlatform, 'clock' | 'centralClient' | 'crypto' | 'deadlines'>;
+	readonly platform: Pick<
+		SignInPlatform,
+		'clock' | 'centralClient' | 'crypto' | 'deadlines' | 'runReadBatch'
+	>;
 	readonly store: Pick<SignInStore, 'organizations' | 'organizationStamps' | 'revisionDelivery'>;
+	readonly openDatabase?: SignInDatabaseFactory;
+	readonly onResolvedSigningKey?: (key: ResolvedSigningKey | null) => void;
 }): {
 	readonly id: 'organization-statement';
 	readonly endpoints: {
@@ -80,11 +87,11 @@ export function createOrganizationStatementPlugin(props: {
 		readonly reSignOrganizationsForKeyChange: KeyChangeEndpoint;
 	};
 } {
-	async function stampRenewalProps(
+	function buildStampRenewalProps(
 		context: GenericEndpointContext,
 		deadline: AbortSignal,
-	): Promise<Omit<OrganizationStampRenewalProps, 'organizationId'>> {
-		const currentKey = await resolveSigningKey(context, signInJwtOptions(props.configuration));
+		currentKey: ResolvedSigningKey | null,
+	): Omit<OrganizationStampRenewalProps, 'organizationId'> {
 		return {
 			stamps: props.store.organizationStamps,
 			revisions: props.store.revisionDelivery,
@@ -105,6 +112,13 @@ export function createOrganizationStatementPlugin(props: {
 			},
 		};
 	}
+	async function stampRenewalProps(
+		context: GenericEndpointContext,
+		deadline: AbortSignal,
+	): Promise<Omit<OrganizationStampRenewalProps, 'organizationId'>> {
+		const currentKey = await resolveSigningKey(context, signInJwtOptions(props.configuration));
+		return buildStampRenewalProps(context, deadline, currentKey);
+	}
 	return {
 		id: 'organization-statement',
 		endpoints: {
@@ -122,13 +136,52 @@ export function createOrganizationStatementPlugin(props: {
 			prepareOrganizationFleetCall: createAuthEndpoint.serverOnly(
 				{ method: 'POST', body: fleetCallSchema },
 				async (context) => {
+					props.onResolvedSigningKey?.(null);
 					// D7: the renewal runs inside the original request, so it ends on its own.
 					const deadline = props.platform.deadlines.start(
 						props.configuration.organizationStampRenewalDeadlineMilliseconds,
 					);
 					try {
+						if (props.openDatabase !== undefined && props.platform.runReadBatch !== undefined) {
+							const batch = await readFleetCallReadinessBatch({
+								openDatabase: props.openDatabase,
+								platform: props.platform,
+								organizationId: context.body.organizationId,
+							});
+							if (batch.kind === 'store-unavailable')
+								return {
+									kind: 'unavailable',
+									renewal: batch,
+									revisions: { kind: 'not-attempted' },
+								};
+							const currentKey = await resolveSigningKey(context, {
+								...signInJwtOptions(props.configuration),
+								adapter: { getJwks: async () => [...batch.value.jwks] },
+							});
+							props.onResolvedSigningKey?.(currentKey);
+							// Only reuse prefetched pending revisions when resolveSigningKey did not write a new key.
+							const reusedPrefetchedKey =
+								currentKey !== null && batch.value.jwks.some((row) => row.id === currentKey.kid);
+							return await prepareOrganizationFleetCall({
+								...buildStampRenewalProps(context, deadline.signal, currentKey),
+								centralClient: props.platform.centralClient,
+								revisions: props.store.revisionDelivery,
+								organizationId: context.body.organizationId,
+								initialReadiness: {
+									stampRecord: batch.value.stampRecord,
+									...(reusedPrefetchedKey
+										? { pendingRevisions: batch.value.pendingRevisions }
+										: {}),
+								},
+							});
+						}
+						const currentKey = await resolveSigningKey(
+							context,
+							signInJwtOptions(props.configuration),
+						);
+						props.onResolvedSigningKey?.(currentKey);
 						return await prepareOrganizationFleetCall({
-							...(await stampRenewalProps(context, deadline.signal)),
+							...buildStampRenewalProps(context, deadline.signal, currentKey),
 							centralClient: props.platform.centralClient,
 							revisions: props.store.revisionDelivery,
 							organizationId: context.body.organizationId,
@@ -160,6 +213,7 @@ export function createOrganizationStatementPlugin(props: {
 			recoverForgottenOrganization: createAuthEndpoint.serverOnly(
 				{ method: 'POST', body: fleetCallSchema },
 				async (context) => {
+					props.onResolvedSigningKey?.(null);
 					const deadline = props.platform.deadlines.start(
 						props.configuration.organizationStampRenewalDeadlineMilliseconds,
 					);

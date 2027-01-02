@@ -55,6 +55,7 @@ export async function openSqliteStorageTestHost(props: {
 		const context = createStorageCaseContext({
 			openDatabase: opened.database.openDatabase,
 			runAtomically: opened.database.runAtomically,
+			runReadBatch: opened.database.runReadBatch,
 			faultInjection: 'driver',
 		});
 		readFault = context.readFault;

@@ -87,17 +87,26 @@ export async function deliverOrganizationRevisions(
 	props: RevisionDeliveryProps & {
 		readonly organizationId: string;
 		readonly kind: 'due' | 'all-unacknowledged-for-organization';
+		/** Prefetched pending rows from an unmodified shared readiness snapshot; consumed on iteration 0 only. */
+		readonly initialPending?: PendingAuthorizationRevisions;
 	},
 ): Promise<OrganizationRevisionDelivery> {
 	const totals: DeliveryTotals = { acknowledged: 0, deferred: 0, discrepancies: 0 };
 	const pushedThisRun = new Set<string>();
+	let prefetchedPending = props.initialPending;
 	for (;;) {
-		// oxlint-disable-next-line no-await-in-loop -- each read follows the ACKs the last batch recorded.
-		const pending = await props.store.readPending({
-			kind: props.kind,
-			limit: authorizationRevisionDrainBatchSize,
-			organizationId: props.organizationId,
-		});
+		let pending: SignInStoreResult<PendingAuthorizationRevisions>;
+		if (prefetchedPending !== undefined) {
+			pending = availableStoreValue(prefetchedPending);
+			prefetchedPending = undefined;
+		} else {
+			// oxlint-disable-next-line no-await-in-loop -- each read follows the ACKs the last batch recorded.
+			pending = await props.store.readPending({
+				kind: props.kind,
+				limit: authorizationRevisionDrainBatchSize,
+				organizationId: props.organizationId,
+			});
+		}
 		if (pending.kind === 'store-unavailable') return pending;
 		const keys = [
 			...pending.value.organizations.map(

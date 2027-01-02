@@ -2,6 +2,7 @@ import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
 
 import { organizationStatementDigestSchema } from '#sign-in-core/contracts/organization-statement';
+import type { AtomicStatement } from '#sign-in-core/contracts/sign-in-platform';
 import {
 	organizationStampTryOutcomes,
 	type OrganizationStampFacts,
@@ -11,12 +12,20 @@ import {
 	type OrganizationStampSettlement,
 } from '#sign-in-core/organizations/organization-stamp-renewal';
 import type {
+	SignInDatabase,
 	SignInDatabaseFactory,
 	SignInStoreResult,
 } from '#sign-in-core/storage/models/sign-in-database';
-import { organizationIdSchema } from '#sign-in-core/storage/models/sign-in-store';
+import {
+	organizationIdSchema,
+	type OrganizationId,
+} from '#sign-in-core/storage/models/sign-in-store';
 import { organization } from '#sign-in-core/storage/sign-in-schema';
-import { availableStoreValue, readStoreValue } from '#sign-in-core/storage/store-query-results';
+import {
+	availableStoreValue,
+	readStoreValue,
+	storeFailure,
+} from '#sign-in-core/storage/store-query-results';
 
 const stampRowSchema = z.strictObject({
 	fleetState: z.enum(['settingUp', 'ready']),
@@ -30,7 +39,51 @@ const stampRowSchema = z.strictObject({
 	fleetStampLastTryAt: z.date().nullable(),
 	fleetStampLastTryOutcome: z.enum(organizationStampTryOutcomes).nullable(),
 });
+const stampRowsSchema = z.array(stampRowSchema).max(1);
 const updatedRowsSchema = z.array(z.strictObject({ id: organizationIdSchema }));
+
+export function selectOrganizationStampQuery(
+	database: SignInDatabase,
+	organizationId: OrganizationId,
+): AtomicStatement & PromiseLike<unknown> {
+	return database
+		.select({
+			fleetState: organization.fleetState,
+			fleetStampDigest: organization.fleetStampDigest,
+			fleetStampExpiresAt: organization.fleetStampExpiresAt,
+			fleetStampSigningKeyId: organization.fleetStampSigningKeyId,
+			fleetStampSent: organization.fleetStampSent,
+			fleetStampRenewedAt: organization.fleetStampRenewedAt,
+			fleetStampUnansweredTries: organization.fleetStampUnansweredTries,
+			fleetStampRefusedTries: organization.fleetStampRefusedTries,
+			fleetStampLastTryAt: organization.fleetStampLastTryAt,
+			fleetStampLastTryOutcome: organization.fleetStampLastTryOutcome,
+		})
+		.from(organization)
+		.where(eq(organization.id, organizationId))
+		.limit(1);
+}
+
+export function parseOrganizationStampRows(
+	rows: unknown,
+): SignInStoreResult<OrganizationStampRecord | null> {
+	const parsed = stampRowsSchema.safeParse(rows);
+	if (!parsed.success) return { kind: 'store-unavailable', reason: 'row-unparseable' };
+	const value = parsed.data[0];
+	if (value === undefined) return availableStoreValue(null);
+	return availableStoreValue({
+		fleetState: value.fleetState,
+		confirmed: confirmedFacts(value),
+		sent: value.fleetStampSent,
+		renewedAt: value.fleetStampRenewedAt?.getTime() ?? null,
+		unansweredTries: value.fleetStampUnansweredTries,
+		refusedTries: value.fleetStampRefusedTries,
+		lastTry:
+			value.fleetStampLastTryAt === null || value.fleetStampLastTryOutcome === null
+				? null
+				: { at: value.fleetStampLastTryAt.getTime(), outcome: value.fleetStampLastTryOutcome },
+	});
+}
 
 function confirmedFacts(row: z.infer<typeof stampRowSchema>): OrganizationStampFacts | null {
 	return row.fleetStampDigest === null ||
@@ -107,43 +160,13 @@ export function createOrganizationStampStore(
 		async readStampRecord(
 			organizationId,
 		): Promise<SignInStoreResult<OrganizationStampRecord | null>> {
-			const row = await readStoreValue(
-				async () =>
-					(
-						await openDatabase()
-							.select({
-								fleetState: organization.fleetState,
-								fleetStampDigest: organization.fleetStampDigest,
-								fleetStampExpiresAt: organization.fleetStampExpiresAt,
-								fleetStampSigningKeyId: organization.fleetStampSigningKeyId,
-								fleetStampSent: organization.fleetStampSent,
-								fleetStampRenewedAt: organization.fleetStampRenewedAt,
-								fleetStampUnansweredTries: organization.fleetStampUnansweredTries,
-								fleetStampRefusedTries: organization.fleetStampRefusedTries,
-								fleetStampLastTryAt: organization.fleetStampLastTryAt,
-								fleetStampLastTryOutcome: organization.fleetStampLastTryOutcome,
-							})
-							.from(organization)
-							.where(eq(organization.id, organizationId))
-							.limit(1)
-					)[0] ?? null,
-				stampRowSchema.nullable(),
-			);
-			if (row.kind === 'store-unavailable') return row;
-			if (row.value === null) return availableStoreValue(null);
-			const value = row.value;
-			return availableStoreValue({
-				fleetState: value.fleetState,
-				confirmed: confirmedFacts(value),
-				sent: value.fleetStampSent,
-				renewedAt: value.fleetStampRenewedAt?.getTime() ?? null,
-				unansweredTries: value.fleetStampUnansweredTries,
-				refusedTries: value.fleetStampRefusedTries,
-				lastTry:
-					value.fleetStampLastTryAt === null || value.fleetStampLastTryOutcome === null
-						? null
-						: { at: value.fleetStampLastTryAt.getTime(), outcome: value.fleetStampLastTryOutcome },
-			});
+			try {
+				return parseOrganizationStampRows(
+					await selectOrganizationStampQuery(openDatabase(), organizationId),
+				);
+			} catch (error) {
+				return storeFailure(error);
+			}
 		},
 		seedConfirmedStamp: async ({ organizationId, stamp }) =>
 			guardedUpdate(async () =>

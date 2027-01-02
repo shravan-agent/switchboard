@@ -141,8 +141,21 @@ export function decideOrganizationStampStep(props: {
 
 /** Rule 4 alone: whether the stamp lets a call out; it never goes over an expired stamp. */
 export type OrganizationStampReadiness =
-	| { readonly kind: 'ready'; readonly renewal: OrganizationStampRenewal }
-	| { readonly kind: 'unavailable'; readonly renewal: OrganizationStampRenewal };
+	| {
+			readonly kind: 'ready';
+			readonly renewal: OrganizationStampRenewal;
+			/**
+			 * Set to `true` ONLY when step 0 consumed `initialRecord` and ended immediately with zero
+			 * DB writes and zero Central calls (`current` or `not-ready`), proving sibling rows from
+			 * the same read snapshot remain fresh.
+			 */
+			readonly unchangedFromInitial?: boolean;
+	  }
+	| {
+			readonly kind: 'unavailable';
+			readonly renewal: OrganizationStampRenewal;
+			readonly unchangedFromInitial?: boolean;
+	  };
 export type OrganizationStampRenewal =
 	| { readonly kind: 'not-ready' }
 	| { readonly kind: 'unseeded' }
@@ -174,6 +187,8 @@ export interface OrganizationStampRenewalProps {
 	readonly deadline: AbortSignal;
 	/** WS7 R-floors: a central found holding nothing has none of this source's ACKs either. */
 	readonly revisions: Pick<AuthorizationRevisionDeliveryRecords, 'forgetCentralAcknowledgements'>;
+	/** Prefetched stamp record from a shared readiness batch; used on step 0 only. */
+	readonly initialRecord?: OrganizationStampRecord | null;
 }
 
 /** A seed, a lost claim or a settled stamp in doubt can each need one more pass. */
@@ -184,11 +199,23 @@ export async function renewOrganizationStampForUse(
 	props: OrganizationStampRenewalProps,
 ): Promise<OrganizationStampReadiness> {
 	let renewal: OrganizationStampRenewal = { kind: 'contended' };
+	let unmodifiedRecord: OrganizationStampRecord | undefined;
+	let unchangedFromInitial = false;
 	for (let step = 0; step < maximumStampSteps; step += 1) {
-		// oxlint-disable-next-line no-await-in-loop -- each step re-reads what the last one wrote.
-		const record = await props.stamps.readStampRecord(props.organizationId);
+		let record: SignInStoreResult<OrganizationStampRecord | null>;
+		if (step === 0 && props.initialRecord !== undefined) {
+			record = { kind: 'available', value: props.initialRecord };
+		} else {
+			// oxlint-disable-next-line no-await-in-loop -- each step re-reads what the last one wrote.
+			record = await props.stamps.readStampRecord(props.organizationId);
+		}
 		if (record.kind === 'store-unavailable') return { kind: 'unavailable', renewal: record };
-		if (record.value === null) return { kind: 'ready', renewal: { kind: 'not-ready' } };
+		if (record.value === null)
+			return {
+				kind: 'ready',
+				renewal: { kind: 'not-ready' },
+				...(step === 0 && props.initialRecord !== undefined ? { unchangedFromInitial: true } : {}),
+			};
 		const nowSeconds = Math.floor(props.clock.now() / 1000);
 		const decision = decideOrganizationStampStep({
 			record: record.value,
@@ -203,18 +230,39 @@ export async function renewOrganizationStampForUse(
 			continue;
 		}
 		renewal = next.renewal;
+		if (
+			decision.kind === 'current' ||
+			decision.kind === 'not-ready' ||
+			decision.kind === 'sent-expired'
+		) {
+			unmodifiedRecord = record.value;
+			if (
+				step === 0 &&
+				props.initialRecord !== undefined &&
+				(decision.kind === 'current' || decision.kind === 'not-ready')
+			)
+				unchangedFromInitial = true;
+		}
 		break;
 	}
-	const settled = await props.stamps.readStampRecord(props.organizationId);
+	const settled: SignInStoreResult<OrganizationStampRecord | null> =
+		unmodifiedRecord !== undefined
+			? { kind: 'available', value: unmodifiedRecord }
+			: await props.stamps.readStampRecord(props.organizationId);
 	if (settled.kind === 'store-unavailable') return { kind: 'unavailable', renewal: settled };
 	const confirmed = settled.value?.confirmed ?? null;
+	const snapshotFlag = unchangedFromInitial ? { unchangedFromInitial: true } : {};
 	// D3: an unseeded or not-ready organization proceeds; central still refuses an expired stamp.
 	// WS7: but an organization central has forgotten waits until its fresh setup lands.
 	if (confirmed === null)
-		return { kind: renewal.kind === 'central-empty' ? 'unavailable' : 'ready', renewal };
+		return {
+			kind: renewal.kind === 'central-empty' ? 'unavailable' : 'ready',
+			renewal,
+			...snapshotFlag,
+		};
 	return confirmed.expiresAt > Math.floor(props.clock.now() / 1000)
-		? { kind: 'ready', renewal }
-		: { kind: 'unavailable', renewal };
+		? { kind: 'ready', renewal, ...snapshotFlag }
+		: { kind: 'unavailable', renewal, ...snapshotFlag };
 }
 
 type StampStepResult =

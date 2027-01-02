@@ -1,4 +1,5 @@
 import { DEVICE_CODE_GRANT_TYPE } from '@better-auth/oauth-provider';
+import type { ResolvedSigningKey } from 'better-auth/plugins/jwt';
 
 import { respondToDeviceApprovalPage } from '#sign-in-core/better-auth/device-approval-page';
 import { renderFactorFormResponse } from '#sign-in-core/better-auth/factor-enrollment-page';
@@ -11,6 +12,7 @@ import { organizationAdminPagePath } from '#sign-in-core/better-auth/organizatio
 import {
 	createOrganizationRevisionDrainTarget,
 	createOrganizationFleetCallRunner,
+	createPersonLinkMintProvider,
 } from '#sign-in-core/better-auth/organization-fleet-call-guard';
 import { organizationChoiceAllows } from '#sign-in-core/better-auth/organization-permission-check';
 import { readNativeOrganizationSessionView } from '#sign-in-core/better-auth/organization-read-session';
@@ -22,7 +24,10 @@ import {
 	parseDeviceForm,
 	projectDevicePollError,
 } from '#sign-in-core/better-auth/person-cli-device-start';
-import { respondToPersonLinkMint } from '#sign-in-core/better-auth/person-link-mint-edge';
+import {
+	respondToPersonLinkMint,
+	type PersonLinkMintProvider,
+} from '#sign-in-core/better-auth/person-link-mint-edge';
 import {
 	createSignInProvider,
 	type SignInProviderProps,
@@ -428,15 +433,27 @@ export function createSignInHttpHandler(
 							decisions: configuration.machineLoginDecisions ?? unavailableMachineLoginDecisions,
 						});
 				}
-				if (personLinkMint?.kind === 'mint')
+				if (personLinkMint?.kind === 'mint') {
+					let resolvedSigningKey: ResolvedSigningKey | undefined;
+					let personLinkMintProvider: PersonLinkMintProvider | undefined;
+					const personLinkRunFleetCall = createOrganizationFleetCallRunner(configuration, {
+						onResolvedSigningKey: (key) => {
+							resolvedSigningKey = key ?? undefined;
+						},
+					});
 					return await respondToPersonLinkMint({
 						get provider() {
-							return provider();
+							return (personLinkMintProvider ??= createPersonLinkMintProvider({
+								...configuration,
+								readResolvedKey: () => resolvedSigningKey,
+							}));
 						},
 						...edge,
+						runFleetCall: personLinkRunFleetCall,
 						client: personLinkMint.client,
 						organizationSegment: personLinkMint.organizationSegment,
 					});
+				}
 			}
 			if (url.pathname === organizationAdminPagePath)
 				return await respondToOrganizationAdminPage({ request, state, configuration, tracer });

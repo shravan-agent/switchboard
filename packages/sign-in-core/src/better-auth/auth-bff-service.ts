@@ -1,5 +1,6 @@
 import { getCookies } from 'better-auth/cookies';
 import { makeSignature } from 'better-auth/crypto';
+import type { ResolvedSigningKey } from 'better-auth/plugins/jwt';
 import { eq } from 'drizzle-orm';
 import { z } from 'zod';
 
@@ -16,9 +17,8 @@ import { fleetPermissionsForRole } from '#sign-in-core/better-auth/fleet-permiss
 import {
 	createOrganizationFleetCallRunner,
 	createOrganizationRevisionDrainTarget,
+	createPersonLinkMintProvider,
 } from '#sign-in-core/better-auth/organization-fleet-call-guard';
-import { createSignInProvider } from '#sign-in-core/better-auth/provider-configuration';
-import { createProviderRequestState } from '#sign-in-core/better-auth/provider-request-state';
 import {
 	createSignInHttpHandler,
 	type SignInHttpConfiguration,
@@ -349,6 +349,7 @@ export function createAuthBffService(
 					if (status === 401) return { ok: false, refusal: { kind: 'session-revoked' } };
 					return unavailable();
 				}
+				let resolvedSigningKey: ResolvedSigningKey | undefined;
 				const result = await mintGuardedPersonLink({
 					decision: {
 						kind: 'authorized',
@@ -356,12 +357,15 @@ export function createAuthBffService(
 						request: {},
 						claims: claims.claims,
 					},
-					runFleetCall: createOrganizationFleetCallRunner(configuration),
+					runFleetCall: createOrganizationFleetCallRunner(configuration, {
+						onResolvedSigningKey: (key) => {
+							resolvedSigningKey = key ?? undefined;
+						},
+					}),
 					async signToken(body) {
-						const provider = createSignInProvider({
+						const provider = createPersonLinkMintProvider({
 							...configuration,
-							requestState: createProviderRequestState(),
-							authority: { kind: 'public' },
+							readResolvedKey: () => resolvedSigningKey,
 						});
 						const signed = await provider.api.signPersonLinkToken({ body });
 						return { kind: 'signed', token: signed.token };

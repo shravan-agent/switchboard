@@ -4,6 +4,8 @@ import { z } from 'zod';
 import {
 	epochMillisecondsSchema,
 	uuid7Schema,
+	type AtomicStatement,
+	type AtomicStatementGroup,
 	type SignInPlatform,
 } from '#sign-in-core/contracts/sign-in-platform';
 import type { PersonFleetAuthorizationSnapshot } from '#sign-in-core/organizations/person-fleet-issuance';
@@ -12,6 +14,7 @@ import {
 	type SecondFactorConfirmation,
 } from '#sign-in-core/second-factors/second-factor-step-up';
 import type {
+	SignInDatabase,
 	SignInDatabaseFactory,
 	SignInStoreResult,
 } from '#sign-in-core/storage/models/sign-in-database';
@@ -25,7 +28,11 @@ import {
 	session,
 	user,
 } from '#sign-in-core/storage/sign-in-schema';
-import { availableStoreValue, readStoreValue } from '#sign-in-core/storage/store-query-results';
+import {
+	availableStoreValue,
+	readStoreValue,
+	storeFailure,
+} from '#sign-in-core/storage/store-query-results';
 
 interface BrowserSnapshot {
 	readonly caller: {
@@ -103,15 +110,24 @@ const cliLoginRowSchema = z.strictObject({
 	...authorityRowShape,
 });
 
-/** One selection for every kind of caller, so no authority is read differently for one of them. */
+/**
+ * One selection for every kind of caller, so no authority is read differently for one of them.
+ * Explicit aliases keep every SQL column name unique in D1 `.batch()` object-key row mapping.
+ */
 const authorityColumns = {
-	memberRole: member.role,
-	subjectId: personFence.id,
-	subjectRevision: personFence.revision,
-	subjectState: personFence.state,
-	organizationRevision: organizationFence.revision,
-	organizationState: organizationFence.state,
-	organizationPolicyDigest: organizationFence.permissionPolicyDigest,
+	memberRole: sql`${member.role}`.mapWith(member.role).as('memberRole'),
+	subjectId: sql`${personFence.id}`.mapWith(personFence.id).as('subjectId'),
+	subjectRevision: sql`${personFence.revision}`.mapWith(personFence.revision).as('subjectRevision'),
+	subjectState: sql`${personFence.state}`.mapWith(personFence.state).as('subjectState'),
+	organizationRevision: sql`${organizationFence.revision}`
+		.mapWith(organizationFence.revision)
+		.as('organizationRevision'),
+	organizationState: sql`${organizationFence.state}`
+		.mapWith(organizationFence.state)
+		.as('organizationState'),
+	organizationPolicyDigest: sql`${organizationFence.permissionPolicyDigest}`
+		.mapWith(organizationFence.permissionPolicyDigest)
+		.as('organizationPolicyDigest'),
 };
 
 function authoritiesFromRow(
@@ -161,6 +177,145 @@ function cliLoginNamed(personId: string, cliLoginId: string): SQL | undefined {
 	return and(eq(personCliLogin.id, cliLoginId), eq(personCliLogin.userId, personId));
 }
 
+const snapshotRowsSchema = z.array(snapshotRowSchema).max(1);
+const cliLoginRowsSchema = z.array(cliLoginRowSchema).max(1);
+
+function parseBrowserSnapshotRows(
+	rows: unknown,
+	organizationId?: OrganizationId,
+): SignInStoreResult<BrowserSnapshot | null> {
+	const parsed = snapshotRowsSchema.safeParse(rows);
+	if (!parsed.success) return { kind: 'store-unavailable', reason: 'row-unparseable' };
+	const row = parsed.data[0];
+	if (row === undefined) return availableStoreValue(null);
+	const sessionExpiresAt = epochMillisecondsSchema.safeParse(row.sessionExpiresAt.getTime());
+	const confirmation =
+		row.secondFactorAt === null || row.secondFactorMethod === null
+			? { success: true as const, data: { kind: 'unconfirmed' as const } }
+			: secondFactorConfirmationSchema.safeParse({
+					kind: 'confirmed',
+					at: row.secondFactorAt,
+					method: row.secondFactorMethod,
+				});
+	if (!sessionExpiresAt.success || !confirmation.success)
+		return { kind: 'store-unavailable', reason: 'row-unparseable' };
+	return availableStoreValue({
+		caller: { personId: row.personId, sessionId: row.sessionId },
+		snapshot: {
+			sessionExpiresAt: sessionExpiresAt.data,
+			organizationId: organizationId ?? row.organizationId,
+			confirmation: confirmation.data,
+			...authoritiesFromRow(row),
+		},
+	});
+}
+
+function parseCliLoginRows(
+	rows: unknown,
+	organizationId: string | undefined,
+	nowMs: number,
+): SignInStoreResult<CliLoginLookup> {
+	const parsed = cliLoginRowsSchema.safeParse(rows);
+	if (!parsed.success) return { kind: 'store-unavailable', reason: 'row-unparseable' };
+	const row = parsed.data[0];
+	if (row === undefined) return availableStoreValue({ kind: 'unmatched' });
+	if (
+		row.revokedAt !== null ||
+		row.expiresAt.getTime() <= nowMs ||
+		!row.emailVerified ||
+		(organizationId !== undefined && organizationId !== row.organizationId)
+	)
+		return availableStoreValue({ kind: 'refused' });
+	const sessionExpiresAt = epochMillisecondsSchema.safeParse(row.expiresAt.getTime());
+	if (!sessionExpiresAt.success) return { kind: 'store-unavailable', reason: 'row-unparseable' };
+	try {
+		return availableStoreValue({
+			kind: 'live',
+			snapshot: {
+				sessionExpiresAt: sessionExpiresAt.data,
+				organizationId: row.organizationId,
+				confirmation: fresherConfirmation(
+					storedConfirmation(row.secondFactorAt, row.secondFactorMethod),
+					storedConfirmation(row.sessionSecondFactorAt, row.sessionSecondFactorMethod),
+				),
+				...authoritiesFromRow(row),
+			},
+		});
+	} catch {
+		return { kind: 'store-unavailable', reason: 'row-unparseable' };
+	}
+}
+
+function buildSnapshotQuery(
+	database: SignInDatabase,
+	identity: SQL | undefined,
+	organizationId?: OrganizationId,
+): AtomicStatement & PromiseLike<unknown> {
+	const scope = organizationId ?? session.activeOrganizationId;
+	return database
+		.select({
+			personId: session.userId,
+			sessionId: session.id,
+			sessionExpiresAt: session.expiresAt,
+			organizationId: session.activeOrganizationId,
+			secondFactorAt: session.secondFactorAt,
+			secondFactorMethod: session.secondFactorMethod,
+			...authorityColumns,
+		})
+		.from(session)
+		.innerJoin(user, and(eq(user.id, session.userId), eq(user.emailVerified, true)))
+		.leftJoin(member, and(eq(member.userId, session.userId), eq(member.organizationId, scope)))
+		.leftJoin(
+			personFence,
+			and(eq(personFence.personId, session.userId), eq(personFence.organizationId, scope)),
+		)
+		.leftJoin(organizationFence, eq(organizationFence.id, scope))
+		.where(identity)
+		.limit(1);
+}
+
+function buildCliLoginQuery(
+	database: SignInDatabase,
+	identity: SQL | undefined,
+	nowMs: number,
+): AtomicStatement & PromiseLike<unknown> {
+	const scope = personCliLogin.organizationId;
+	return database
+		.select({
+			organizationId: personCliLogin.organizationId,
+			expiresAt: personCliLogin.expiresAt,
+			revokedAt: personCliLogin.revokedAt,
+			emailVerified: user.emailVerified,
+			secondFactorAt: personCliLogin.secondFactorAt,
+			secondFactorMethod: personCliLogin.secondFactorMethod,
+			sessionSecondFactorAt: session.secondFactorAt,
+			sessionSecondFactorMethod: session.secondFactorMethod,
+			...authorityColumns,
+		})
+		.from(personCliLogin)
+		.innerJoin(user, eq(user.id, personCliLogin.userId))
+		.leftJoin(
+			session,
+			and(
+				eq(session.id, personCliLogin.approvingSessionId),
+				eq(session.userId, personCliLogin.userId),
+				gt(session.expiresAt, new Date(nowMs)),
+			),
+		)
+		.leftJoin(
+			member,
+			and(eq(member.userId, personCliLogin.userId), eq(member.organizationId, scope)),
+		)
+		.leftJoin(
+			personFence,
+			and(eq(personFence.personId, personCliLogin.userId), eq(personFence.organizationId, scope)),
+		)
+		.leftJoin(organizationFence, eq(organizationFence.id, scope))
+		.where(identity)
+		.orderBy(desc(personCliLogin.createdAt))
+		.limit(1);
+}
+
 export function createPersonFleetAuthorizationStore(props: {
 	readonly openDatabase: SignInDatabaseFactory;
 	readonly platform: SignInPlatform;
@@ -170,47 +325,12 @@ export function createPersonFleetAuthorizationStore(props: {
 		identity: SQL | undefined,
 		organizationId?: OrganizationId,
 	): Promise<SignInStoreResult<BrowserSnapshot | null>> {
-		const database = props.openDatabase();
-		const scope = organizationId ?? session.activeOrganizationId;
 		const rows = await readStoreValue(
-			async () =>
-				database
-					.select({
-						personId: session.userId,
-						sessionId: session.id,
-						sessionExpiresAt: session.expiresAt,
-						organizationId: session.activeOrganizationId,
-						secondFactorAt: session.secondFactorAt,
-						secondFactorMethod: session.secondFactorMethod,
-						...authorityColumns,
-					})
-					.from(session)
-					.innerJoin(user, and(eq(user.id, session.userId), eq(user.emailVerified, true)))
-					.leftJoin(
-						member,
-						and(eq(member.userId, session.userId), eq(member.organizationId, scope)),
-					)
-					.leftJoin(
-						personFence,
-						and(eq(personFence.personId, session.userId), eq(personFence.organizationId, scope)),
-					)
-					.leftJoin(organizationFence, eq(organizationFence.id, scope))
-					.where(identity)
-					.limit(1),
-			z.array(snapshotRowSchema).max(1),
+			async () => buildSnapshotQuery(props.openDatabase(), identity, organizationId),
+			snapshotRowsSchema,
 		);
 		if (rows.kind === 'store-unavailable') return rows;
-		const row = rows.value[0];
-		if (row === undefined) return availableStoreValue(null);
-		return availableStoreValue({
-			caller: { personId: row.personId, sessionId: row.sessionId },
-			snapshot: {
-				sessionExpiresAt: epochMillisecondsSchema.parse(row.sessionExpiresAt.getTime()),
-				organizationId: organizationId ?? row.organizationId,
-				confirmation: storedConfirmation(row.secondFactorAt, row.secondFactorMethod),
-				...authoritiesFromRow(row),
-			},
-		});
+		return parseBrowserSnapshotRows(rows.value, organizationId);
 	}
 	/** The newest login `identity` matches, revoked and expired ones included. */
 	async function lookUpCliLogin(
@@ -218,71 +338,12 @@ export function createPersonFleetAuthorizationStore(props: {
 		organizationId: string | undefined,
 	): Promise<SignInStoreResult<CliLoginLookup>> {
 		const nowMs = props.platform.clock.now();
-		const scope = personCliLogin.organizationId;
 		const rows = await readStoreValue(
-			async () =>
-				props
-					.openDatabase()
-					.select({
-						organizationId: personCliLogin.organizationId,
-						expiresAt: personCliLogin.expiresAt,
-						revokedAt: personCliLogin.revokedAt,
-						emailVerified: user.emailVerified,
-						secondFactorAt: personCliLogin.secondFactorAt,
-						secondFactorMethod: personCliLogin.secondFactorMethod,
-						sessionSecondFactorAt: session.secondFactorAt,
-						sessionSecondFactorMethod: session.secondFactorMethod,
-						...authorityColumns,
-					})
-					.from(personCliLogin)
-					.innerJoin(user, eq(user.id, personCliLogin.userId))
-					.leftJoin(
-						session,
-						and(
-							eq(session.id, personCliLogin.approvingSessionId),
-							eq(session.userId, personCliLogin.userId),
-							gt(session.expiresAt, new Date(nowMs)),
-						),
-					)
-					.leftJoin(
-						member,
-						and(eq(member.userId, personCliLogin.userId), eq(member.organizationId, scope)),
-					)
-					.leftJoin(
-						personFence,
-						and(
-							eq(personFence.personId, personCliLogin.userId),
-							eq(personFence.organizationId, scope),
-						),
-					)
-					.leftJoin(organizationFence, eq(organizationFence.id, scope))
-					.where(identity)
-					.orderBy(desc(personCliLogin.createdAt))
-					.limit(1),
-			z.array(cliLoginRowSchema).max(1),
+			async () => buildCliLoginQuery(props.openDatabase(), identity, nowMs),
+			cliLoginRowsSchema,
 		);
 		if (rows.kind === 'store-unavailable') return rows;
-		const row = rows.value[0];
-		if (row === undefined) return availableStoreValue({ kind: 'unmatched' });
-		if (
-			row.revokedAt !== null ||
-			row.expiresAt.getTime() <= nowMs ||
-			!row.emailVerified ||
-			(organizationId !== undefined && organizationId !== row.organizationId)
-		)
-			return availableStoreValue({ kind: 'refused' });
-		return availableStoreValue({
-			kind: 'live',
-			snapshot: {
-				sessionExpiresAt: epochMillisecondsSchema.parse(row.expiresAt.getTime()),
-				organizationId: row.organizationId,
-				confirmation: fresherConfirmation(
-					storedConfirmation(row.secondFactorAt, row.secondFactorMethod),
-					storedConfirmation(row.sessionSecondFactorAt, row.sessionSecondFactorMethod),
-				),
-				...authoritiesFromRow(row),
-			},
-		});
+		return parseCliLoginRows(rows.value, organizationId, nowMs);
 	}
 	async function readPersonFleetSnapshot(
 		...[personId, sessionId, organizationId]: Parameters<
@@ -349,6 +410,62 @@ export function createPersonFleetAuthorizationStore(props: {
 			return availableStoreValue(login.value.kind === 'live' ? login.value.snapshot : null);
 		},
 		async readCliOrSessionPersonFleetSnapshot(personId, sid, organizationId, dpopJkt) {
+			const { runReadBatch } = props.platform;
+			if (runReadBatch !== undefined) {
+				try {
+					const nowMs = props.platform.clock.now();
+					const database = props.openDatabase();
+					const namedQuery = buildCliLoginQuery(database, cliLoginNamed(personId, sid), nowMs);
+					const approvingQuery =
+						dpopJkt !== undefined
+							? buildCliLoginQuery(
+									database,
+									and(
+										eq(personCliLogin.approvingSessionId, sid),
+										eq(personCliLogin.userId, personId),
+										eq(personCliLogin.organizationId, organizationId),
+										eq(personCliLogin.dpopJkt, dpopJkt),
+									),
+									nowMs,
+								)
+							: undefined;
+					const sessionQuery = buildSnapshotQuery(
+						database,
+						and(eq(session.id, sid), eq(session.userId, personId)),
+						organizationId,
+					);
+					const batch: AtomicStatementGroup =
+						approvingQuery !== undefined
+							? [namedQuery, approvingQuery, sessionQuery]
+							: [namedQuery, sessionQuery];
+					const outcome = await runReadBatch(batch);
+					if (outcome.kind === 'failed')
+						return { kind: 'store-unavailable', reason: outcome.reason };
+					if (outcome.rows.length !== batch.length)
+						return { kind: 'store-unavailable', reason: 'row-unparseable' };
+					const named = parseCliLoginRows(outcome.rows[0], organizationId, nowMs);
+					if (named.kind === 'store-unavailable') return named;
+					if (named.value.kind !== 'unmatched')
+						return availableStoreValue(named.value.kind === 'live' ? named.value.snapshot : null);
+					if (approvingQuery !== undefined) {
+						const approving = parseCliLoginRows(outcome.rows[1], organizationId, nowMs);
+						if (approving.kind === 'store-unavailable') return approving;
+						if (approving.value.kind !== 'unmatched')
+							return availableStoreValue(
+								approving.value.kind === 'live' ? approving.value.snapshot : null,
+							);
+					}
+					const snapshot = parseBrowserSnapshotRows(
+						outcome.rows[approvingQuery !== undefined ? 2 : 1],
+						organizationId,
+					);
+					return snapshot.kind === 'store-unavailable'
+						? snapshot
+						: availableStoreValue(snapshot.value?.snapshot ?? null);
+				} catch (error) {
+					return storeFailure(error);
+				}
+			}
 			const named = await lookUpCliLogin(cliLoginNamed(personId, sid), organizationId);
 			if (named.kind === 'store-unavailable') return named;
 			const login =

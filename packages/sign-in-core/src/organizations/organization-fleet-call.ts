@@ -7,11 +7,21 @@ import {
 import type { ForgottenOrganizationRecovery } from '#sign-in-core/organizations/organization-central-recovery';
 import {
 	renewOrganizationStampForUse,
+	type OrganizationStampRecord,
 	type OrganizationStampRenewal,
 	type OrganizationStampRenewalProps,
 } from '#sign-in-core/organizations/organization-stamp-renewal';
 import { withinDeadline } from '#sign-in-core/organizations/within-deadline';
-import type { AuthorizationRevisionDeliveryRecords } from '#sign-in-core/storage/authorization-revision-delivery-store';
+import type {
+	AuthorizationRevisionDeliveryRecords,
+	PendingAuthorizationRevisions,
+} from '#sign-in-core/storage/authorization-revision-delivery-store';
+
+export interface OrganizationFleetCallInitialReadiness {
+	readonly stampRecord: OrganizationStampRecord | null;
+	/** Present only when no post-batch write occurred before stamp renewal (e.g. no JWKS auto-mint). */
+	readonly pendingRevisions?: PendingAuthorizationRevisions;
+}
 
 /** Whether the original Fleet call may go out, with what the guard run did to get there. */
 export type OrganizationFleetCallReadiness = {
@@ -37,11 +47,19 @@ export async function prepareOrganizationFleetCall(
 		readonly revisions: AuthorizationRevisionDeliveryRecords;
 		readonly centralClient: OrganizationStampRenewalProps['centralClient'] &
 			Pick<CentralLinkClient, 'pushAuthorizationRevision'>;
+		readonly initialReadiness?: OrganizationFleetCallInitialReadiness;
 	},
 ): Promise<OrganizationFleetCallReadiness> {
-	const stamp = await renewOrganizationStampForUse(props);
+	const stamp = await renewOrganizationStampForUse(
+		props.initialReadiness === undefined
+			? props
+			: { ...props, initialRecord: props.initialReadiness.stampRecord },
+	);
 	if (stamp.kind === 'unavailable')
 		return { kind: 'unavailable', renewal: stamp.renewal, revisions: { kind: 'not-attempted' } };
+	// Reuse prefetched pending revisions ONLY when step 0 ran with zero writes and zero Central calls.
+	const initialPending =
+		stamp.unchangedFromInitial === true ? props.initialReadiness?.pendingRevisions : undefined;
 	const revisions = await deliverOrganizationRevisions({
 		kind: 'all-unacknowledged-for-organization',
 		store: props.revisions,
@@ -49,6 +67,7 @@ export async function prepareOrganizationFleetCall(
 		clock: props.clock,
 		deadline: props.deadline,
 		organizationId: props.organizationId,
+		...(initialPending === undefined ? {} : { initialPending }),
 	});
 	return {
 		kind: revisions.kind === 'delivered' ? 'ready' : 'unavailable',

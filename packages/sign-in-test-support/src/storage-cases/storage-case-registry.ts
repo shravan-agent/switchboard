@@ -1,6 +1,7 @@
 import { authorizationFenceStoreCases } from '#sign-in-test-support/storage-cases/authorization-fence-store-cases';
 import { authorizationRevisionDeliveryCases } from '#sign-in-test-support/storage-cases/authorization-revision-delivery-cases';
 import { concurrentFirstClientLinks } from '#sign-in-test-support/storage-cases/concurrent-client-link-case';
+import { fleetCallBatchingCases } from '#sign-in-test-support/storage-cases/fleet-call-batching-cases';
 import { organizationCentralEmptyCases } from '#sign-in-test-support/storage-cases/organization-central-empty-cases';
 import { organizationCentralForgotCases } from '#sign-in-test-support/storage-cases/organization-central-forgot-cases';
 import { organizationFleetCallCases } from '#sign-in-test-support/storage-cases/organization-fleet-call-cases';
@@ -58,6 +59,7 @@ export const storageCaseDefinitions: readonly StorageCaseDefinition[] = [
 	...organizationStampRenewalCases,
 	...organizationStampDeadlineCases,
 	...organizationFleetCallCases,
+	...fleetCallBatchingCases,
 	...organizationCentralEmptyCases,
 	...organizationCentralForgotCases,
 	{

@@ -1,9 +1,10 @@
 import { and, asc, eq, gt, gte, inArray, lt, lte } from 'drizzle-orm';
 import { z } from 'zod';
 
-import type { SignInPlatform } from '#sign-in-core/contracts/sign-in-platform';
+import type { AtomicStatement, SignInPlatform } from '#sign-in-core/contracts/sign-in-platform';
 import { atomicStoreRows } from '#sign-in-core/storage/atomic-store-rows';
 import type {
+	SignInDatabase,
 	SignInDatabaseFactory,
 	SignInStoreResult,
 } from '#sign-in-core/storage/models/sign-in-database';
@@ -114,6 +115,9 @@ const pendingOrganizationSchema = z.strictObject({
 	state: z.enum(['active', 'stopped', 'deleted']),
 	permissionPolicyDigest: z.string(),
 });
+const pendingOrganizationWithNextAttemptSchema = pendingOrganizationSchema.extend({
+	nextAttemptAt: z.number().int(),
+});
 const pendingPersonSchema = z.strictObject({
 	subjectId: z.string(),
 	organizationId: z.string(),
@@ -121,6 +125,89 @@ const pendingPersonSchema = z.strictObject({
 	revision: z.number().int(),
 	state: z.enum(['active', 'inactive']),
 });
+
+export function selectPendingOrganizationRevisionsQuery(props: {
+	readonly database: SignInDatabase;
+	readonly limit: number;
+	readonly now: number;
+	readonly organizationId?: string;
+}): AtomicStatement {
+	return props.database
+		.select({
+			organizationId: organizationFence.id,
+			revision: organizationFence.revision,
+			state: organizationFence.state,
+			permissionPolicyDigest: organizationFence.permissionPolicyDigest,
+			nextAttemptAt: organizationFence.nextAttemptAt,
+		})
+		.from(organizationFence)
+		.where(
+			and(
+				gt(organizationFence.revision, organizationFence.acknowledgedRevision),
+				props.organizationId === undefined
+					? lte(organizationFence.nextAttemptAt, props.now)
+					: eq(organizationFence.id, props.organizationId),
+			),
+		)
+		.orderBy(asc(organizationFence.nextAttemptAt), asc(organizationFence.id))
+		.limit(props.limit);
+}
+
+export function selectPendingPersonRevisionsQuery(props: {
+	readonly database: SignInDatabase;
+	readonly kind: PendingRevisionQuery['kind'];
+	readonly limit: number;
+	readonly now: number;
+	readonly organizationId?: string;
+}): AtomicStatement {
+	return props.database
+		.select({
+			subjectId: personFence.id,
+			organizationId: personFence.organizationId,
+			personId: personFence.personId,
+			revision: personFence.revision,
+			state: personFence.state,
+		})
+		.from(personFence)
+		.where(
+			and(
+				gt(personFence.revision, personFence.acknowledgedRevision),
+				props.organizationId === undefined
+					? undefined
+					: eq(personFence.organizationId, props.organizationId),
+				props.kind === 'due' ? lte(personFence.nextAttemptAt, props.now) : undefined,
+			),
+		)
+		.orderBy(asc(personFence.nextAttemptAt), asc(personFence.id))
+		.limit(props.limit);
+}
+
+export function parsePendingAuthorizationRevisionRows(props: {
+	readonly kind: PendingRevisionQuery['kind'];
+	readonly now: number;
+	readonly organizationRows: unknown;
+	readonly personRows: unknown;
+}): SignInStoreResult<PendingAuthorizationRevisions> {
+	const organizations = z
+		.array(pendingOrganizationWithNextAttemptSchema)
+		.safeParse(props.organizationRows);
+	if (!organizations.success) return { kind: 'store-unavailable', reason: 'row-unparseable' };
+	const persons = z.array(pendingPersonSchema).safeParse(props.personRows);
+	if (!persons.success) return { kind: 'store-unavailable', reason: 'row-unparseable' };
+	const blockedOrganizationIds =
+		props.kind === 'due'
+			? organizations.data
+					.filter((row) => row.nextAttemptAt > props.now)
+					.map((row) => row.organizationId)
+			: [];
+	return availableStoreValue({
+		organizations: organizations.data
+			.filter((row) => !blockedOrganizationIds.includes(row.organizationId))
+			.map(({ nextAttemptAt: _nextAttemptAt, ...row }) => row),
+		persons: persons.data,
+		blockedOrganizationIds,
+	});
+}
 const changedRowsSchema = z.array(z.object({ id: z.string() }));
 const synchronizationFenceSchema = z.strictObject({
 	organizationId: z.string(),
@@ -165,66 +252,27 @@ export function createAuthorizationRevisionDeliveryStore(props: {
 		async readPending({ kind, limit, organizationId }) {
 			try {
 				const now = props.platform.clock.now();
-				const organizationsQuery = database()
-					.select({
-						organizationId: organizationFence.id,
-						revision: organizationFence.revision,
-						state: organizationFence.state,
-						permissionPolicyDigest: organizationFence.permissionPolicyDigest,
-						nextAttemptAt: organizationFence.nextAttemptAt,
-					})
-					.from(organizationFence)
-					.where(
-						and(
-							gt(organizationFence.revision, organizationFence.acknowledgedRevision),
-							organizationId === undefined
-								? lte(organizationFence.nextAttemptAt, now)
-								: eq(organizationFence.id, organizationId),
-						),
-					)
-					.orderBy(asc(organizationFence.nextAttemptAt), asc(organizationFence.id))
-					.limit(limit);
-				const personsQuery = database()
-					.select({
-						subjectId: personFence.id,
-						organizationId: personFence.organizationId,
-						personId: personFence.personId,
-						revision: personFence.revision,
-						state: personFence.state,
-					})
-					.from(personFence)
-					.where(
-						and(
-							gt(personFence.revision, personFence.acknowledgedRevision),
-							organizationId === undefined
-								? undefined
-								: eq(personFence.organizationId, organizationId),
-							kind === 'due' ? lte(personFence.nextAttemptAt, now) : undefined,
-						),
-					)
-					.orderBy(asc(personFence.nextAttemptAt), asc(personFence.id))
-					.limit(limit);
+				const openedDatabase = database();
+				const organizationsQuery = selectPendingOrganizationRevisionsQuery({
+					database: openedDatabase,
+					limit,
+					now,
+					...(organizationId === undefined ? {} : { organizationId }),
+				});
+				const personsQuery = selectPendingPersonRevisionsQuery({
+					database: openedDatabase,
+					kind,
+					limit,
+					now,
+					...(organizationId === undefined ? {} : { organizationId }),
+				});
 				const outcome = await props.platform.runAtomically([organizationsQuery, personsQuery]);
-				const organizations = atomicStoreRows(
-					outcome,
-					0,
-					pendingOrganizationSchema.extend({ nextAttemptAt: z.number().int() }),
-				);
-				if (organizations.kind === 'store-unavailable') return organizations;
-				const persons = atomicStoreRows(outcome, 1, pendingPersonSchema);
-				if (persons.kind === 'store-unavailable') return persons;
-				const blockedOrganizationIds =
-					kind === 'due'
-						? organizations.value
-								.filter((row) => row.nextAttemptAt > now)
-								.map((row) => row.organizationId)
-						: [];
-				return availableStoreValue({
-					organizations: organizations.value
-						.filter((row) => !blockedOrganizationIds.includes(row.organizationId))
-						.map(({ nextAttemptAt: _nextAttemptAt, ...row }) => row),
-					persons: persons.value,
-					blockedOrganizationIds,
+				if (outcome.kind === 'failed') return { kind: 'store-unavailable', reason: outcome.reason };
+				return parsePendingAuthorizationRevisionRows({
+					kind,
+					now,
+					organizationRows: outcome.rows[0],
+					personRows: outcome.rows[1],
 				});
 			} catch (error) {
 				return storeFailure(error);
