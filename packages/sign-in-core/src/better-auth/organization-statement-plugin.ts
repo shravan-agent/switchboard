@@ -23,7 +23,7 @@ import {
 	type OrganizationKeyChangeRun,
 } from '#sign-in-core/organizations/organization-key-change';
 import type { OrganizationStampRenewalProps } from '#sign-in-core/organizations/organization-stamp-renewal';
-import { readFleetCallReadinessBatch } from '#sign-in-core/storage/fleet-call-readiness-batch';
+import { readFleetCallReadinessBatch } from '#sign-in-core/storage/fleet-call-readiness/fleet-call-readiness-batch';
 import type { SignInDatabaseFactory } from '#sign-in-core/storage/models/sign-in-database';
 import { organizationIdSchema, type SignInStore } from '#sign-in-core/storage/models/sign-in-store';
 

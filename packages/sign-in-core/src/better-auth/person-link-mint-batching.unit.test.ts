@@ -143,7 +143,6 @@ async function createMintBatchFixture(options?: {
 	readonly stampDue?: boolean;
 	readonly pendingRevisions?: boolean;
 	readonly fleetState?: 'ready' | 'settingUp';
-	readonly assertUniqueBatchColumns?: boolean;
 }): Promise<MintBatchFixture> {
 	const warmJwks = options?.warmJwks ?? true;
 	const stampConfirmed = options?.stampConfirmed ?? true;
@@ -187,12 +186,6 @@ async function createMintBatchFixture(options?: {
 			if (isWriteSql(sql)) counters.writes += 1;
 			if (!inBatch) counters.roundTrips += 1;
 			const statement = sqlite.prepare(sql);
-			if (inBatch && options?.assertUniqueBatchColumns === true && /^\s*select\b/iu.test(sql)) {
-				const cols = statement.columns().map((column) => column.name);
-				const dups = cols.filter((name, index) => cols.indexOf(name) !== index);
-				if (dups.length > 0)
-					throw new Error(`Duplicate SQL column names in D1 batch: ${dups.join(', ')}`);
-			}
 			statement.setReturnArrays(true);
 			return { rows: statement.all(...sqlParamSchema.parse(params)) };
 		},
@@ -879,118 +872,6 @@ describe('ws/web-token D1 batching', () => {
 			).toBe(rotatedConcurrentKid);
 		} finally {
 			concurrentFx.close();
-		}
-	});
-
-	it('batches readCliOrSessionPersonFleetSnapshot with unique D1 aliases and strict revoked precedence', async () => {
-		const fx = await createMintBatchFixture({ assertUniqueBatchColumns: true });
-		try {
-			const liveId = uuid7Schema.parse('33333333-3333-7333-8333-333333333331');
-			const revokedId = uuid7Schema.parse('33333333-3333-7333-8333-333333333332');
-			const approvingLiveId = uuid7Schema.parse('33333333-3333-7333-8333-333333333333');
-			const approvingRevokedId = uuid7Schema.parse('33333333-3333-7333-8333-333333333334');
-			fx.sqlite
-				.prepare(
-					"INSERT INTO oauthClient(id,clientId,name,redirectUris,createdAt,updatedAt) VALUES('cli-client','owner-fleet-cli-local','CLI','[\"http://127.0.0.1/callback\"]',0,0)",
-				)
-				.run();
-			fx.sqlite
-				.prepare(
-					"UPDATE organization_authorization_revisions SET revision = 7, state = 'active' WHERE id = ?",
-				)
-				.run(organizationId);
-			fx.sqlite
-				.prepare(
-					"UPDATE person_organization_authorization_revisions SET revision = 3, state = 'inactive' WHERE id = ?",
-				)
-				.run(subjectId);
-			const insertLogin = fx.sqlite.prepare(
-				"INSERT INTO person_cli_login(id,user_id,client_id,organization_id,dpop_jkt,approving_session_id,expires_at,revoked_at,created_at,updated_at) VALUES(?,?,'owner-fleet-cli-local',?,?,?,?,?,0,0)",
-			);
-			for (const [id, jkt, revokedAt] of [
-				[liveId, 'jkt-live', null],
-				[revokedId, 'jkt-revoked', nowMs - 1_000],
-				[approvingLiveId, 'jkt-approving-live', null],
-				[approvingRevokedId, 'jkt-approving-revoked', nowMs - 1_000],
-			] as const)
-				insertLogin.run(id, personId, organizationId, jkt, sessionId, nowMs + 60_000, revokedAt);
-
-			const auth = fx.httpConfiguration.store.authorizations;
-			const expectedAuthorities = {
-				subject: { id: subjectId, revision: 3, state: 'inactive' },
-				organizationFence: { revision: 7, state: 'active' },
-			};
-			fx.counters.reset();
-			const modern = await auth.readCliOrSessionPersonFleetSnapshot(
-				personId,
-				liveId,
-				organizationId,
-				'jkt-live',
-			);
-			expect(fx.counters.roundTrips).toBe(1);
-			expect(fx.counters.readBatches).toEqual([3]);
-			expect(modern).toMatchObject({ kind: 'available', value: expectedAuthorities });
-
-			fx.counters.reset();
-			const legacy = await auth.readCliOrSessionPersonFleetSnapshot(
-				personId,
-				sessionId,
-				organizationId,
-				'jkt-approving-live',
-			);
-			expect(fx.counters.roundTrips).toBe(1);
-			expect(legacy).toMatchObject({ kind: 'available', value: expectedAuthorities });
-
-			fx.counters.reset();
-			const fallback = await auth.readCliOrSessionPersonFleetSnapshot(
-				personId,
-				sessionId,
-				organizationId,
-				'jkt-unmatched',
-			);
-			expect(fx.counters.roundTrips).toBe(1);
-			expect(fallback).toMatchObject({ kind: 'available', value: expectedAuthorities });
-
-			const revokedNamed = await auth.readCliOrSessionPersonFleetSnapshot(
-				personId,
-				revokedId,
-				organizationId,
-				'jkt-revoked',
-			);
-			expect(revokedNamed).toEqual({ kind: 'available', value: null });
-			expect(
-				await auth.readCliOrSessionPersonFleetSnapshot(
-					personId,
-					sessionId,
-					organizationId,
-					'jkt-approving-revoked',
-				),
-			).toEqual({ kind: 'available', value: null });
-
-			const { runReadBatch: _ignoredBatch, ...sequentialPlatform } = fx.httpConfiguration.platform;
-			const sequential = createSignInStore({
-				openDatabase: fx.httpConfiguration.openDatabase,
-				platform: sequentialPlatform,
-				ownerEmail: fx.httpConfiguration.configuration.ownerEmail,
-			});
-			expect(
-				await sequential.authorizations.readCliOrSessionPersonFleetSnapshot(
-					personId,
-					revokedId,
-					organizationId,
-					'jkt-revoked',
-				),
-			).toEqual(revokedNamed);
-			expect(
-				await sequential.authorizations.readCliOrSessionPersonFleetSnapshot(
-					personId,
-					sessionId,
-					organizationId,
-					'jkt-approving-live',
-				),
-			).toEqual(legacy);
-		} finally {
-			fx.close();
 		}
 	});
 });

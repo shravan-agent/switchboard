@@ -12,7 +12,7 @@ import {
 } from '../../../sign-in-core/src/contracts/sign-in-platform';
 import { createAuthorizationRevisionDeliveryStore } from '../../../sign-in-core/src/storage/authorization-revision-delivery-store';
 import { listPendingDeviceCodesForApprover } from '../../../sign-in-core/src/storage/device-code-store';
-import { readFleetCallReadinessBatch } from '../../../sign-in-core/src/storage/fleet-call-readiness-batch';
+import { readFleetCallReadinessBatch } from '../../../sign-in-core/src/storage/fleet-call-readiness/fleet-call-readiness-batch';
 import {
 	organizationIdSchema,
 	personIdSchema,
