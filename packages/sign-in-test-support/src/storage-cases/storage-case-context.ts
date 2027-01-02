@@ -16,7 +16,16 @@ import {
 	type DatabaseFault,
 } from '#sign-in-test-support/test-fixtures/database-fault-identity';
 import { unreachedDeadline } from '#sign-in-test-support/test-fixtures/manual-deadlines';
+import type { DriverTrip } from '#sign-in-test-support/test-fixtures/recording-d1-database';
 import { webSignInCrypto } from '#sign-in-test-support/test-fixtures/recording-sign-in-capabilities';
+
+const isWriteSql = (query: string): boolean => /^\s*(?:insert|update|delete)\b/iu.test(query);
+
+export interface DriverTripCounts {
+	readonly roundTrips: number;
+	readonly writes: number;
+	readonly batches: number;
+}
 
 export const storageCaseTime = 2_208_988_800_000;
 export const storageCaseOwnerEmail = 'storage-owner@example.invalid';
@@ -54,6 +63,9 @@ export interface StorageCaseContext {
 	readonly issuedIds: readonly string[];
 	readonly openCount: () => number;
 	readonly readBatchCount: () => number;
+	readonly driverTrips: () => DriverTripCounts;
+	readonly resetDriverTrips: () => void;
+	readonly recordDriverTrip: (trip: DriverTrip) => void;
 	readonly clockReadCount: () => number;
 	readonly setTime: (milliseconds: number) => void;
 	readonly readFault: () => DatabaseFault | null;
@@ -75,6 +87,9 @@ export function createStorageCaseContext(props: {
 }): StorageCaseContext {
 	let openCount = 0;
 	let readBatches = 0;
+	let driverRoundTrips = 0;
+	let driverWrites = 0;
+	let driverBatches = 0;
 	let sequence = 0;
 	let clockReads = 0;
 	let controlledTime = epochMillisecondsSchema.parse(storageCaseTime);
@@ -169,6 +184,23 @@ export function createStorageCaseContext(props: {
 		store: createSignInStore({ openDatabase, platform, ownerEmail: storageCaseOwnerEmail }),
 		openCount: () => openCount,
 		readBatchCount: () => readBatches,
+		driverTrips: () => ({
+			roundTrips: driverRoundTrips,
+			writes: driverWrites,
+			batches: driverBatches,
+		}),
+		resetDriverTrips: () => {
+			driverRoundTrips = 0;
+			driverWrites = 0;
+			driverBatches = 0;
+		},
+		recordDriverTrip: (trip) => {
+			driverRoundTrips += 1;
+			if (trip.kind === 'batch') driverBatches += 1;
+			for (const query of trip.queries) {
+				if (isWriteSql(query)) driverWrites += 1;
+			}
+		},
 		clockReadCount: () => clockReads,
 		setTime: (milliseconds) => {
 			controlledTime = epochMillisecondsSchema.parse(milliseconds);
@@ -200,6 +232,9 @@ export function createStorageCaseContext(props: {
 		resetExecutionState: () => {
 			openCount = 0;
 			readBatches = 0;
+			driverRoundTrips = 0;
+			driverWrites = 0;
+			driverBatches = 0;
 			sequence = 0;
 			clockReads = 0;
 			controlledTime = epochMillisecondsSchema.parse(storageCaseTime);

@@ -115,6 +115,11 @@ function recordWrite(call: PreparedDriverCall, changedRows: number): void {
 	}
 }
 
+export interface DriverTrip {
+	readonly kind: 'single' | 'batch';
+	readonly queries: readonly string[];
+}
+
 /** Test-only public driver wrapper. The SQL and parameters come only from Drizzle;
  * identity-based rejection precedes execution, and every other call reaches real D1. */
 export function recordingD1Database(
@@ -123,6 +128,8 @@ export function recordingD1Database(
 	readFault: () => DatabaseFault | null = () => activeFault,
 	/** Runs once the rows of a read (alone, or in a batch after the whole batch) are back. */
 	afterDriverRead: (query: string) => Promise<void> = async () => undefined,
+	/** Observes every standalone D1 call or batch trip at the real binding boundary. */
+	onDriverTrip?: (trip: DriverTrip) => void,
 ): AuthWorkerEnv['DB'] {
 	let failUserReadAfterInsert = false;
 	function rejectFault(call: PreparedDriverCall): void {
@@ -171,6 +178,7 @@ export function recordingD1Database(
 		}): Promise<[string[], ...TValue[]] | TValue[]> {
 			try {
 				rejectFault(call);
+				onDriverTrip?.({ kind: 'single', queries: [query] });
 				await observer.beforeRead(call);
 				if (options?.columnNames === true) {
 					const result = await statement.raw<TValue>({ columnNames: true });
@@ -189,17 +197,26 @@ export function recordingD1Database(
 				throw error;
 			}
 		}
+		function first<TValue = unknown>(colName: string): Promise<TValue | null>;
+		function first<TValue = Record<string, unknown>>(): Promise<TValue | null>;
+		async function first<TValue = unknown>(colName?: string): Promise<TValue | null> {
+			rejectFault(call);
+			onDriverTrip?.({ kind: 'single', queries: [query] });
+			return colName === undefined ? statement.first<TValue>() : statement.first<TValue>(colName);
+		}
 		const wrapped = {
 			bind: (...values: unknown[]) => wrapStatement(statement.bind(...values), query, values),
-			first: statement.first.bind(statement),
+			first,
 			async run<TValue>(): Promise<D1Result<TValue>> {
 				rejectFault(call);
+				onDriverTrip?.({ kind: 'single', queries: [query] });
 				const result = await statement.run<TValue>();
 				recordWrite(call, result.meta.changes);
 				return result;
 			},
 			async all<TValue>(): Promise<D1Result<TValue>> {
 				rejectFault(call);
+				onDriverTrip?.({ kind: 'single', queries: [query] });
 				const result = await statement.all<TValue>();
 				recordWrite(call, result.meta.changes);
 				await afterDriverRead(query);
@@ -221,6 +238,7 @@ export function recordingD1Database(
 			return call;
 		});
 		try {
+			onDriverTrip?.({ kind: 'batch', queries: entries.map((entry) => entry.query) });
 			for (const entry of entries) await observer.beforeRead(entry);
 			const results = await runner(entries.map((entry) => entry.statement));
 			for (const entry of entries) await observer.afterRead(entry);
@@ -236,7 +254,10 @@ export function recordingD1Database(
 		prepare: (query) => wrapStatement(binding.prepare(query), query, []),
 		batch: <TValue>(statements: D1PreparedStatement[]) =>
 			runBatch<TValue>(statements, (group) => binding.batch<TValue>(group)),
-		exec: binding.exec.bind(binding),
+		exec: async (query: string) => {
+			onDriverTrip?.({ kind: 'single', queries: [query] });
+			return binding.exec(query);
+		},
 		dump: binding.dump.bind(binding),
 		withSession(constraint): D1DatabaseSession {
 			const session = binding.withSession(constraint);

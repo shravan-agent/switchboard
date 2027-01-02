@@ -12,6 +12,7 @@ import {
 import { recordingD1Database } from '#sign-in-test-support/test-fixtures/recording-d1-database';
 
 const noInjectedFault: StorageCaseContext['readFault'] = () => null;
+const ignoreDriverTrip: StorageCaseContext['recordDriverTrip'] = () => undefined;
 
 export default {
 	async fetch(request: Request, bindings: AuthWorkerEnv): Promise<Response> {
@@ -19,6 +20,7 @@ export default {
 			const command = storageCommandSchema.parse(await request.json());
 			let readFault: StorageCaseContext['readFault'] = noInjectedFault;
 			let startReadInterleaving: StorageCaseContext['startReadInterleaving'] = () => null;
+			let recordDriverTrip: StorageCaseContext['recordDriverTrip'] = ignoreDriverTrip;
 			const host = signInWorkerConfiguration({
 				...bindings,
 				DB: recordingD1Database(
@@ -27,6 +29,9 @@ export default {
 					() => readFault(),
 					async (query) => {
 						await startReadInterleaving(query);
+					},
+					(trip) => {
+						recordDriverTrip(trip);
 					},
 				),
 			});
@@ -40,6 +45,7 @@ export default {
 			});
 			readFault = context.readFault;
 			startReadInterleaving = context.startReadInterleaving;
+			recordDriverTrip = context.recordDriverTrip;
 			return Response.json({
 				kind: 'result',
 				value: await executeStorageCommand(context, command),

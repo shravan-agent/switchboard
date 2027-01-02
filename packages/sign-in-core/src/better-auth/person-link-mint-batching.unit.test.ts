@@ -60,6 +60,28 @@ const webClientSecret = 'test-only-web-client-secret-'.repeat(3);
 const sqlParamSchema = z.array(z.union([z.number(), z.string(), z.null()]));
 const isWriteSql = (sql: string): boolean => /^\s*(?:insert|update|delete)\b/iu.test(sql);
 
+function recoveryClient(digestChar: string, signingKeyId: string): Partial<CentralLinkClient> {
+	let reads = 0;
+	return {
+		readStatementDigest: async () => {
+			reads += 1;
+			return reads === 1
+				? { kind: 'none' }
+				: {
+						kind: 'current',
+						digest: digestChar.repeat(64),
+						expiresAt: nowSeconds + 90 * 86_400,
+						signingKeyId,
+					};
+		},
+		provisionOrganization: async () => ({ kind: 'provisioned' }),
+		pushAuthorizationRevision: async (push) => ({
+			kind: 'acknowledged',
+			acknowledgedRevision: push.revision,
+		}),
+	};
+}
+
 function buildWebClaims(jti: Uuid7, targetOrgId: string = organizationId): PersonLinkTokenClaims {
 	return personLinkTokenClaimsSchema.parse({
 		token_profile: 'person-ws-web',
@@ -120,12 +142,14 @@ async function createMintBatchFixture(options?: {
 	readonly stampConfirmed?: boolean;
 	readonly stampDue?: boolean;
 	readonly pendingRevisions?: boolean;
+	readonly fleetState?: 'ready' | 'settingUp';
 	readonly assertUniqueBatchColumns?: boolean;
 }): Promise<MintBatchFixture> {
 	const warmJwks = options?.warmJwks ?? true;
 	const stampConfirmed = options?.stampConfirmed ?? true;
 	const stampDue = options?.stampDue ?? false;
 	const pendingRevisions = options?.pendingRevisions ?? false;
+	const fleetState = options?.fleetState ?? 'ready';
 	const sqlite = new DatabaseSync(':memory:');
 	const migrations = 'packages/sign-in-core/drizzle';
 	for (const file of readdirSync(migrations)
@@ -320,7 +344,7 @@ async function createMintBatchFixture(options?: {
 				slug,
 				slug,
 				0,
-				'ready',
+				fleetState,
 				stampConfirmed ? 'a'.repeat(64) : null,
 				stampConfirmed ? stampExpiry : null,
 				stampConfirmed ? kid : null,
@@ -607,7 +631,11 @@ describe('ws/web-token D1 batching', () => {
 	});
 
 	it('F5: bootstraps empty jwks without stale revisions, signs legacy null alg/crv, and fails closed on corrupt jwks', async () => {
-		const emptyFx = await createMintBatchFixture({ warmJwks: false, stampConfirmed: false });
+		const emptyFx = await createMintBatchFixture({
+			warmJwks: false,
+			stampConfirmed: false,
+			fleetState: 'settingUp',
+		});
 		try {
 			const pushes: string[] = [];
 			let bumped = false;
@@ -703,30 +731,6 @@ describe('ws/web-token D1 batching', () => {
 	);
 
 	it('isolates resolved keys across recovery rotation, failed recovery prepare, and concurrent mints', async () => {
-		const recoveryClient = (
-			digestChar: string,
-			signingKeyId: string,
-		): Partial<CentralLinkClient> => {
-			let reads = 0;
-			return {
-				readStatementDigest: async () => {
-					reads += 1;
-					return reads === 1
-						? { kind: 'none' }
-						: {
-								kind: 'current',
-								digest: digestChar.repeat(64),
-								expiresAt: nowSeconds + 90 * 86_400,
-								signingKeyId,
-							};
-				},
-				provisionOrganization: async () => ({ kind: 'provisioned' }),
-				pushAuthorizationRevision: async (push) => ({
-					kind: 'acknowledged',
-					acknowledgedRevision: push.revision,
-				}),
-			};
-		};
 		const fx = await createMintBatchFixture();
 		try {
 			let prepareCalls = 0;
@@ -806,31 +810,73 @@ describe('ws/web-token D1 batching', () => {
 			fx.close();
 		}
 
-		// Two concurrent mints synchronize at runReadBatch without cross-contaminating key cells.
+		// Two concurrent mints isolate request-scoped key cells even if JWKS rotates mid-flight.
 		const concurrentFx = await createMintBatchFixture();
 		try {
-			const barrier = Promise.withResolvers<void>();
-			let arrived = 0;
-			concurrentFx.setReadBatchInterceptor(async (group, run) => {
-				arrived += 1;
-				if (arrived === 2) barrier.resolve();
-				await barrier.promise;
-				return run(group);
+			concurrentFx.sqlite
+				.prepare(
+					'UPDATE person_organization_authorization_revisions SET acknowledged_revision = 0 WHERE id = ?',
+				)
+				.run(subjectId);
+			const firstJwks = z
+				.object({ keys: z.array(z.looseObject({ kty: z.string() })) })
+				.parse(await (await readSignInJwksResponse(concurrentFx.httpConfiguration)).json());
+			const firstEnteredPush = Promise.withResolvers<void>();
+			const allowFirstPushFinish = Promise.withResolvers<void>();
+			concurrentFx.setCentralClient({
+				pushAuthorizationRevision: async (push) => {
+					firstEnteredPush.resolve();
+					await allowFirstPushFinish.promise;
+					return { kind: 'acknowledged', acknowledgedRevision: push.revision };
+				},
 			});
-			const [firstRes, secondRes] = await Promise.all([
-				concurrentFx.mintDirect({ orgId: organizationId }),
-				concurrentFx.mintDirect({ orgId: secondOrganizationId }),
-			]);
+			const firstPromise = concurrentFx.mintDirect({ orgId: organizationId });
+			await firstEnteredPush.promise;
+			// Rotate JWKS to a brand-new key K2 while request 1 is paused after resolving K1.
+			concurrentFx.sqlite.prepare('DELETE FROM jwks').run();
+			await createPersonLinkMintProvider(concurrentFx.httpConfiguration).api.signPersonLinkToken({
+				body: buildWebClaims(concurrentFx.httpConfiguration.platform.ids.nextId()),
+			});
+			const rotatedConcurrentKid = z
+				.object({ id: z.string() })
+				.parse(concurrentFx.sqlite.prepare('SELECT id FROM jwks LIMIT 1').get()).id;
+			const secondJwks = z
+				.object({ keys: z.array(z.looseObject({ kty: z.string() })) })
+				.parse(await (await readSignInJwksResponse(concurrentFx.httpConfiguration)).json());
+			const secondRes = await concurrentFx.mintDirect({ orgId: secondOrganizationId });
+			allowFirstPushFinish.resolve();
+			const firstRes = await firstPromise;
 			expect(firstRes.status).toBe(200);
 			expect(secondRes.status).toBe(200);
-			await concurrentFx.verifyWebToken(
-				z.object({ token: z.string() }).parse(await firstRes.json()).token,
-				organizationId,
-			);
-			await concurrentFx.verifyWebToken(
-				z.object({ token: z.string() }).parse(await secondRes.json()).token,
-				secondOrganizationId,
-			);
+			expect(rotatedConcurrentKid).not.toBe(concurrentFx.kid);
+			const combinedJwkSet = createLocalJWKSet({
+				keys: [...firstJwks.keys, ...secondJwks.keys],
+			});
+			const verifyCombined = async (token: string, expectedOrg: string): Promise<string> => {
+				const verified = await jwtVerify(token, combinedJwkSet, {
+					issuer,
+					audience: webLinkAudience,
+					typ: personLinkTokenType,
+					algorithms: ['EdDSA'],
+					currentDate: new Date(nowMs),
+				});
+				expect(personLinkTokenClaimsSchema.parse(verified.payload).organization_id).toBe(
+					expectedOrg,
+				);
+				return z.string().parse(verified.protectedHeader.kid);
+			};
+			expect(
+				await verifyCombined(
+					z.object({ token: z.string() }).parse(await firstRes.json()).token,
+					organizationId,
+				),
+			).toBe(concurrentFx.kid);
+			expect(
+				await verifyCombined(
+					z.object({ token: z.string() }).parse(await secondRes.json()).token,
+					secondOrganizationId,
+				),
+			).toBe(rotatedConcurrentKid);
 		} finally {
 			concurrentFx.close();
 		}

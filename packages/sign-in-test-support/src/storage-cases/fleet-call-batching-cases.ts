@@ -14,16 +14,21 @@ import {
 	personLinkTokenClaimsSchema,
 	personOrganizationAuthorizationRevisions as personFence,
 	session,
+	signInConfigurationSchema,
 	uuid7Schema,
 	type AuthorizationRevisionPush,
 } from '@agent-collaboration/sign-in-core';
 import {
+	createAuthBffService,
 	createOrganizationFleetCallGuard,
 	createOrganizationFleetCallRunner,
 	createPersonLinkMintProvider,
+	createSignInHttpHandler,
 	readSignInJwksResponse,
 	type SignInHttpConfiguration,
 } from '@agent-collaboration/sign-in-core/better-auth';
+import { getCookies } from 'better-auth/cookies';
+import { makeSignature } from 'better-auth/crypto';
 import type { ResolvedSigningKey } from 'better-auth/plugins/jwt';
 import { eq } from 'drizzle-orm';
 import { createLocalJWKSet, jwtVerify } from 'jose';
@@ -558,6 +563,188 @@ async function legacyNullableJwksRowSignsAndCorruptRowFailsClosed(
 	};
 }
 
+/**
+ * F4 deciding dual-host test (real D1 binding on workerd + real SQLite on Node): steady-state
+ * direct HTTP and AuthBff ws/web-token mints execute in exactly 2 driver round-trips and 0 writes
+ * with production-like machineLogin + firstPartyWebClients enabled, while missing cookies do 0 RTs
+ * and expired sessions do 1 RT.
+ */
+async function steadyStateMintRoundTripsAndWrites(context: StorageCaseContext): Promise<unknown> {
+	await resetStorageCase(context);
+	const now = context.platform.clock.now();
+	const nowSeconds = Math.floor(now / 1000);
+	const organizationId = organizationIdSchema.parse(context.platform.ids.nextId());
+	const sessionId = uuid7Schema.parse(context.platform.ids.nextId());
+	const subjectId = context.platform.ids.nextId();
+	const webClientId = 'storage-first-party-web';
+	const base = storageProviderProperties(context, organizationId);
+	const httpConfiguration: SignInHttpConfiguration = {
+		...base,
+		endSessionSigningKey: 'test-only-storage-end-session-'.repeat(3),
+		firstPartyWebClientSecrets: { [webClientId]: 'test-only-web-secret-'.repeat(3) },
+		configuration: signInConfigurationSchema.parse({
+			...base.configuration,
+			machineLogin: {
+				routerClientId: '11111111-1111-7111-8111-111111111114',
+				machineAudience: 'https://central.example.invalid/machine',
+				linkUrlTemplate: 'https://central.example.invalid/organizations/{organization_id}',
+			},
+			firstPartyWebClients: [
+				{
+					clientId: webClientId,
+					origin: 'https://app.example.invalid',
+					callbackPath: '/auth/callback',
+					postLogoutRedirectPath: '/auth/signed-out',
+					audience: 'https://app.example.invalid',
+					tokenEndpointAuthMethod: 'client_secret_basic',
+					allowedAcrValues: ['urn:switchboard:2fa:any'],
+				},
+			],
+		}),
+	};
+	const { kid, jwksJson } = await seedWarmSigningKey(context, httpConfiguration);
+	const personId = await createStoragePerson(context, 'driver-count@example.invalid');
+	await context
+		.openDatabase()
+		.insert(organization)
+		.values({
+			id: organizationId,
+			name: 'Driver Count Org',
+			slug: `driver-count-${organizationId}`,
+			createdAt: new Date(now),
+			fleetState: 'ready',
+			fleetStampDigest: 'a'.repeat(64),
+			fleetStampExpiresAt: nowSeconds + 90 * 86_400,
+			fleetStampSigningKeyId: kid,
+		});
+	await context
+		.openDatabase()
+		.insert(member)
+		.values({
+			id: context.platform.ids.nextId(),
+			organizationId,
+			userId: personId,
+			role: 'owner',
+			createdAt: new Date(now),
+		});
+	await context.openDatabase().insert(organizationFence).values({
+		id: organizationId,
+		revision: 1,
+		state: 'active',
+		permissionPolicyDigest: fleetPermissionPolicyDigest,
+		acknowledgedRevision: 1,
+		nextAttemptAt: now,
+		createdAt: now,
+		updatedAt: now,
+	});
+	await context.openDatabase().insert(personFence).values({
+		id: subjectId,
+		organizationId,
+		personId,
+		revision: 1,
+		state: 'active',
+		acknowledgedRevision: 1,
+		nextAttemptAt: now,
+		createdAt: now,
+		updatedAt: now,
+	});
+	const sessionToken = 'storage-driver-count-session-token';
+	await context
+		.openDatabase()
+		.insert(session)
+		.values({
+			id: sessionId,
+			userId: personId,
+			activeOrganizationId: organizationId,
+			token: sessionToken,
+			expiresAt: new Date(now + 3_600_000),
+			createdAt: new Date(now),
+			updatedAt: new Date(now),
+		});
+	const issuer = httpConfiguration.configuration.issuer;
+	const signature = await makeSignature(sessionToken, httpConfiguration.secret);
+	const cookie = `${getCookies({ baseURL: issuer }).sessionToken.name}=${encodeURIComponent(`${sessionToken}.${signature}`)}`;
+	const handler = createSignInHttpHandler(httpConfiguration);
+	const bff = createAuthBffService(httpConfiguration);
+	const jwkSet = createLocalJWKSet(
+		z.object({ keys: z.array(z.looseObject({ kty: z.string() })) }).parse(jwksJson),
+	);
+	const verifyKid = async (token: string): Promise<string | null> => {
+		const verified = await jwtVerify(token, jwkSet, {
+			issuer,
+			audience: httpConfiguration.configuration.centralWebLinkAudience,
+			typ: 'at+jwt',
+			algorithms: ['EdDSA'],
+			currentDate: new Date(epochMillisecondsSchema.parse(now)),
+		});
+		const claims = personLinkTokenClaimsSchema.parse(verified.payload);
+		return claims.organization_id === organizationId && claims.sub === personId
+			? (verified.protectedHeader.kid ?? null)
+			: null;
+	};
+	const mintUrl = `${issuer}/api/fleet/organizations/${organizationId}/ws/web-token`;
+
+	// 1. Direct HTTP steady state
+	context.resetDriverTrips();
+	const directRes = await handler(
+		new Request(mintUrl, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json', origin: issuer, cookie },
+			body: '{}',
+		}),
+	);
+	const directTrips = context.driverTrips();
+	const directToken =
+		directRes.status === 200
+			? z.object({ token: z.string() }).parse(await directRes.json()).token
+			: '';
+	const directKidMatches = directToken !== '' && (await verifyKid(directToken)) === kid;
+
+	// 2. Split-origin AuthBff steady state
+	context.resetDriverTrips();
+	const bffRes = await bff.mintPersonLinkWebToken({
+		sub: personId,
+		sid: sessionId,
+		organizationId,
+	});
+	const bffTrips = context.driverTrips();
+	const bffKidMatches = bffRes.ok && (await verifyKid(bffRes.token)) === kid;
+
+	// 3. Direct HTTP missing cookie (0 RTs, 0 writes)
+	context.resetDriverTrips();
+	const missingCookieRes = await handler(
+		new Request(mintUrl, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json', origin: issuer },
+			body: '{}',
+		}),
+	);
+	const missingCookieTrips = context.driverTrips();
+
+	// 4. Direct HTTP expired session (1 RT, 0 writes)
+	await context
+		.openDatabase()
+		.update(session)
+		.set({ expiresAt: new Date(now - 1000) })
+		.where(eq(session.id, sessionId));
+	context.resetDriverTrips();
+	const expiredSessionRes = await handler(
+		new Request(mintUrl, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json', origin: issuer, cookie },
+			body: '{}',
+		}),
+	);
+	const expiredSessionTrips = context.driverTrips();
+
+	return {
+		direct: { status: directRes.status, trips: directTrips, kidMatches: directKidMatches },
+		bff: { ok: bffRes.ok, trips: bffTrips, kidMatches: bffKidMatches },
+		missingCookie: { status: missingCookieRes.status, trips: missingCookieTrips },
+		expiredSession: { status: expiredSessionRes.status, trips: expiredSessionTrips },
+	};
+}
+
 export const fleetCallBatchingCases: readonly StorageCaseDefinition[] = [
 	{
 		name: 'fleet call batching: a person revision committed during stamp seed is re-read and pushed before ready (F1)',
@@ -597,5 +784,15 @@ export const fleetCallBatchingCases: readonly StorageCaseDefinition[] = [
 			},
 		},
 		run: legacyNullableJwksRowSignsAndCorruptRowFailsClosed,
+	},
+	{
+		name: 'fleet call batching: steady-state direct HTTP and AuthBff ws/web-token mints run in exactly 2 round-trips and 0 writes (F4)',
+		expected: {
+			direct: { status: 200, trips: { roundTrips: 2, writes: 0, batches: 1 }, kidMatches: true },
+			bff: { ok: true, trips: { roundTrips: 2, writes: 0, batches: 1 }, kidMatches: true },
+			missingCookie: { status: 401, trips: { roundTrips: 0, writes: 0, batches: 0 } },
+			expiredSession: { status: 401, trips: { roundTrips: 1, writes: 0, batches: 0 } },
+		},
+		run: steadyStateMintRoundTripsAndWrites,
 	},
 ];
